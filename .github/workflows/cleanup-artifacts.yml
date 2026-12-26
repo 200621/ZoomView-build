@@ -1,0 +1,62 @@
+name: Cleanup Old Artifacts & Caches
+
+on:
+  schedule:
+    - cron: '22 3 */3 * *'
+  workflow_dispatch: {}   # 支持手动触发
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const KEEP_PER_NAME = 2;
+            const { owner, repo } = context.repo;
+            const actions = github.rest.actions;
+            const artifacts = await github.paginate(actions.listArtifactsForRepo, { owner, repo, per_page: 100 });
+            const groups = new Map();
+            for (const a of artifacts) {
+              if (a.expired) continue;
+              // Docker build records have a different generated name on every run.
+              const name = a.name.endsWith('.dockerbuild') ? '*.dockerbuild' : a.name;
+              if (!groups.has(name)) groups.set(name, []);
+              groups.get(name).push(a);
+            }
+
+            const runs = new Map();
+            for (const [name, group] of groups) {
+              if (group.length <= KEEP_PER_NAME) continue;
+              group.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
+              let kept = 0;
+              const remove = [];
+              for (const a of group) {
+                const run_id = a.workflow_run?.id;
+                if (!run_id) continue;
+                if (!runs.has(run_id)) {
+                  const { data } = await actions.getWorkflowRun({ owner, repo, run_id });
+                  runs.set(run_id, data.conclusion);
+                }
+                const result = runs.get(run_id);
+                if (!result) continue;
+                if (result === 'success' && kept < KEEP_PER_NAME) kept++;
+                else remove.push(a);
+              }
+              if (kept < KEEP_PER_NAME) continue;
+              for (const a of remove) {
+                await actions.deleteArtifact({ owner, repo, artifact_id: a.id });
+                console.log(`Deleted ${name} (${a.id})`);
+              }
+            }
+
+            const caches = await github.paginate(actions.getActionsCacheList, { owner, repo, per_page: 100 });
+            caches.sort((a, b) => Date.parse(b.last_accessed_at) - Date.parse(a.last_accessed_at));
+            for (const c of caches.slice(3)) {
+              await actions.deleteActionsCacheById({ owner, repo, cache_id: c.id });
+              console.log(`Deleted cache ${c.key} (${c.id})`);
+            }
